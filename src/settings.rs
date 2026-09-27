@@ -588,6 +588,19 @@ pub struct Settings {
     /// The microphone, speaker and camera picked in Settings, for recording,
     /// playback and calls alike.
     pub devices: DevicePreferences,
+    /// Automatically transcribe voice messages.
+    #[serde(default)]
+    pub auto_transcribe_voice: bool,
+    /// Language code for transcription ("auto", "pt", "en", "es", etc.).
+    #[serde(default = "default_whisper_language")]
+    pub whisper_language: String,
+    /// Optional custom path to a model file.
+    #[serde(default)]
+    pub whisper_model_path: Option<std::path::PathBuf>,
+}
+
+fn default_whisper_language() -> String {
+    "auto".to_string()
 }
 
 /// The devices picked in Settings, each by the system's own id for it
@@ -764,6 +777,9 @@ impl Default for Settings {
             window_y: None,
             window_maximized: false,
             devices: DevicePreferences::default(),
+            auto_transcribe_voice: false,
+            whisper_language: default_whisper_language(),
+            whisper_model_path: None,
         }
     }
 }
