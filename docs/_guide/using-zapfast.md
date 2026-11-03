@@ -94,8 +94,9 @@ scripts, styles and HTML comments.
 It downloads only the start of the page, up to the end of its head (`</head>`
 or `<body`), and never more than 2 MiB. Edits and captions get no card.
 The card is sent with the message. ZapFast identifies
-itself to the site as ZapFast, and some sites give no preview to apps they do
-not recognise, in which case the message goes out with a plain link. ZapFast
+itself with WhatsApp's crawler signature, though some sites give no preview
+without client-side scripts, in which case the message goes out with a plain
+link. ZapFast
 never looks up or contacts addresses on this computer or your local network
 itself, and refuses links that name one outright. With a proxy set, the proxy
 looks up the name instead. Click the cross on the card to send the link without

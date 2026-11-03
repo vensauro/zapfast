@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::model::{ComposedPreview, LinkPreview};
 
-const USER_AGENT: &str = concat!("ZapFast/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = "WhatsApp/2.24.1.1";
 /// Page and picture together.
 const TOTAL_TIME: Duration = Duration::from_secs(5);
 /// The end of `TOTAL_TIME` kept for parsing the page, a head of at most
