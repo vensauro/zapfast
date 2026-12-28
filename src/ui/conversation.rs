@@ -10028,7 +10028,7 @@ fn content(
                         ui.painter().galley(rect.min, galley, color);
                     }
                     if resp
-                        .on_hover_text("Transcribe voice message using Whisper")
+                        .on_hover_text("Transcribe voice message using tinyasr")
                         .clicked()
                     {
                         actions.push(Action::TranscribeAudio {
@@ -15148,6 +15148,7 @@ END:VCARD"
             seconds: Some(4),
             voice_note: true,
             waveform: Vec::new(),
+            transcription: None,
         };
         assert_eq!(
             name(&voice, "ogg"),
@@ -17756,6 +17757,7 @@ mod reaction_tests {
             connected: false,
             poll_voting: &app.poll_voting,
             interactive_pending: &app.interactive_sending,
+            transcribing: &app.transcribing,
             anchor: None,
             open_menu,
             reaction: None,

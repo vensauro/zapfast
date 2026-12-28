@@ -559,14 +559,14 @@ fn sections(app: &App) -> Vec<Section> {
         translated(locale, "Transcribe voice messages automatically"),
         translated(
             locale,
-            "Transcribes incoming voice messages in the background using Whisper.",
+            "Transcribes incoming voice messages in the background using tinyasr.",
         ),
         |settings| &mut settings.auto_transcribe_voice,
     );
     let model_status = crate::whisper::active_model_display_name(app.settings.whisper_model_path.as_deref())
-        .unwrap_or_else(|| "No model found. Click Choose model to select a ggml-*.bin file.".to_string());
+        .unwrap_or_else(|| "No model found. Place a .tzf (or .tzf.gz) model and silero_vad.onnx in the models folder.".to_string());
     chats.row(
-        translated(locale, "Whisper model"),
+        translated(locale, "tinyasr model"),
         translated(
             locale,
             "Offline speech recognition model for transcribing voice messages.",
@@ -607,7 +607,7 @@ fn sections(app: &App) -> Vec<Section> {
         translated(locale, "Transcription language"),
         translated(
             locale,
-            "Language used by Whisper for audio transcription.",
+            "Language used by tinyasr for audio transcription.",
         ),
         move |ui, app| {
             let languages = [

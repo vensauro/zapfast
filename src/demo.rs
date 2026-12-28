@@ -16915,6 +16915,7 @@ mod tests {
                         seconds: Some(5),
                         voice_note: note,
                         waveform: demo_waveform(),
+                        transcription: None,
                     },
                 )];
                 render(&mut app, &ctx);
@@ -16986,6 +16987,7 @@ mod tests {
                         seconds: Some(353),
                         voice_note: false,
                         waveform: Vec::new(),
+                        transcription: None,
                     },
                 )
             })

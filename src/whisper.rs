@@ -1,15 +1,20 @@
-//! Audio transcription using Whisper (whisper.cpp via whisper-rs).
+//! Offline audio transcription using tinyasr (https://github.com/dkaraush/tinyasr).
 //!
-//! Models can be located in the local application data directory,
-//! next to the binary, or in the sibling `cyber_transcript` project.
+//! Expects a quantized `.tzf` (or `.tzf.gz`) recognizer model and `silero_vad.onnx`
+//! (or `.gz`). Optionally uses `tinylid.bin` (or `.gz`) for automatic language
+//! detection when a multilingual model pack is loaded and language is set to `"auto"`,
+//! and `tinypar.tpar` (or `.gz`) for automatic paragraph splitting.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
-/// Information about a supported or downloaded Whisper model.
+/// Information about a common tinyasr regional model pack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelInfo {
     pub name: &'static str,
@@ -19,80 +24,79 @@ pub struct ModelInfo {
 
 pub const AVAILABLE_MODELS: [ModelInfo; 5] = [
     ModelInfo {
-        name: "Whisper Tiny",
-        filename: "ggml-tiny.bin",
-        size_str: "75 MB",
+        name: "English / Spanish / Italian / Portuguese",
+        filename: "en-es-it-pt.tzf",
+        size_str: "31 MB",
     },
     ModelInfo {
-        name: "Whisper Base",
-        filename: "ggml-base.bin",
-        size_str: "142 MB",
+        name: "English / Russian / Ukrainian",
+        filename: "en-ru-uk.tzf",
+        size_str: "32 MB",
     },
     ModelInfo {
-        name: "Whisper Small (Recommended)",
-        filename: "ggml-small.bin",
-        size_str: "466 MB",
+        name: "French / German",
+        filename: "fr-de.tzf",
+        size_str: "31 MB",
     },
     ModelInfo {
-        name: "Whisper Medium",
-        filename: "ggml-medium.bin",
-        size_str: "1.5 GB",
+        name: "Chinese",
+        filename: "zh.tzf",
+        size_str: "36 MB",
     },
     ModelInfo {
-        name: "Whisper Large v3",
-        filename: "ggml-large-v3.bin",
-        size_str: "3.1 GB",
+        name: "Japanese",
+        filename: "ja.tzf",
+        size_str: "37 MB",
     },
 ];
 
-/// Collects directories to inspect for whisper ggml models.
+/// Collects directories to inspect for tinyasr model files.
 pub fn model_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
     // 1. App standard directories
     let app_dirs = crate::paths::AppDirs::discover();
-    dirs.push(app_dirs.state.join("models"));
-    dirs.push(app_dirs.config.join("models"));
-    dirs.push(app_dirs.cache.join("models"));
+    for base in [&app_dirs.state, &app_dirs.config, &app_dirs.cache] {
+        dirs.push(base.join("models").join("tinyasr"));
+        dirs.push(base.join("models"));
+    }
 
     if let Some(proj_dirs) = directories::ProjectDirs::from("me", "paolino", "zapfast") {
+        dirs.push(proj_dirs.data_dir().join("models").join("tinyasr"));
         dirs.push(proj_dirs.data_dir().join("models"));
+        dirs.push(proj_dirs.config_dir().join("models").join("tinyasr"));
         dirs.push(proj_dirs.config_dir().join("models"));
     }
     if let Some(proj_dirs) = directories::ProjectDirs::from("rocks", "zapfast", "ZapFast") {
+        dirs.push(proj_dirs.data_dir().join("models").join("tinyasr"));
         dirs.push(proj_dirs.data_dir().join("models"));
+        dirs.push(proj_dirs.config_dir().join("models").join("tinyasr"));
         dirs.push(proj_dirs.config_dir().join("models"));
     }
 
     // 2. Relative to current working dir / executable (portable packages)
+    dirs.push(PathBuf::from("models").join("tinyasr"));
     dirs.push(PathBuf::from("models"));
-    dirs.push(PathBuf::from("bin/whisper"));
+    dirs.push(PathBuf::from("bin").join("tinyasr"));
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
+            dirs.push(parent.join("models").join("tinyasr"));
             dirs.push(parent.join("models"));
-            dirs.push(parent.join("bin/whisper"));
+            dirs.push(parent.join("bin").join("tinyasr"));
+            dirs.push(parent.join("../models").join("tinyasr"));
             dirs.push(parent.join("../models"));
+            dirs.push(parent.join("../../models").join("tinyasr"));
             dirs.push(parent.join("../../models"));
         }
     }
 
-    // 3. User standard cache / whisper folders
+    // 3. User standard cache / share folders
     if let Some(home) = directories::UserDirs::new() {
         let home_dir = home.home_dir();
-        dirs.push(home_dir.join(".cache").join("whisper"));
-        dirs.push(home_dir.join(".local").join("share").join("whisper"));
-        let codes = home_dir.join("Documents").join("codes");
-        dirs.push(codes.join("cyber_transcript/src-tauri/bin/whisper"));
-        dirs.push(codes.join("cyber_transcript/bin/whisper"));
-        dirs.push(codes.join("cyber_transcript/cyber_transcript_egui/bin/whisper"));
+        dirs.push(home_dir.join(".cache").join("tinyasr"));
+        dirs.push(home_dir.join(".local").join("share").join("tinyasr"));
     }
-
-    // 4. Sibling cyber_transcript project directories
-    dirs.push(PathBuf::from("../cyber_transcript/src-tauri/bin/whisper"));
-    dirs.push(PathBuf::from("../cyber_transcript/bin/whisper"));
-    dirs.push(PathBuf::from("../../cyber_transcript/src-tauri/bin/whisper"));
-    dirs.push(PathBuf::from("../../cyber_transcript/bin/whisper"));
 
     // Deduplicate preserving order
     let mut unique = Vec::new();
@@ -109,8 +113,17 @@ pub fn model_search_dirs() -> Vec<PathBuf> {
     unique
 }
 
-/// Discovers an available whisper ggml model file on the local machine.
-pub fn find_whisper_model(override_path: Option<&Path>) -> Option<PathBuf> {
+/// Checks whether a path looks like a tinyasr recognizer archive (`.tzf` or `.tzf.gz`).
+fn is_tzf_path(path: &Path) -> bool {
+    let name = match path.file_name().and_then(|n| n.to_str()) {
+        Some(n) => n.to_ascii_lowercase(),
+        None => return false,
+    };
+    name.ends_with(".tzf") || name.ends_with(".tzf.gz")
+}
+
+/// Discovers an available tinyasr `.tzf` / `.tzf.gz` model file on the local machine.
+pub fn find_tinyasr_model(override_path: Option<&Path>) -> Option<PathBuf> {
     if let Some(custom) = override_path {
         if custom.is_file() {
             return Some(custom.to_path_buf());
@@ -118,17 +131,21 @@ pub fn find_whisper_model(override_path: Option<&Path>) -> Option<PathBuf> {
     }
 
     let candidate_names = [
-        "ggml-small.bin",
-        "ggml-base.bin",
-        "ggml-tiny.bin",
-        "ggml-medium.bin",
-        "ggml-large-v3.bin",
-        "ggml-large.bin",
+        "en-es-it-pt.tzf",
+        "en-es-it-pt.tzf.gz",
+        "en-ru-uk.tzf",
+        "en-ru-uk.tzf.gz",
+        "fr-de.tzf",
+        "fr-de.tzf.gz",
+        "zh.tzf",
+        "zh.tzf.gz",
+        "ja.tzf",
+        "ja.tzf.gz",
     ];
 
     let dirs = model_search_dirs();
 
-    // First check for preferred known models
+    // First check preferred known models
     for name in &candidate_names {
         for dir in &dirs {
             let candidate = dir.join(name);
@@ -138,22 +155,13 @@ pub fn find_whisper_model(override_path: Option<&Path>) -> Option<PathBuf> {
         }
     }
 
-    // Otherwise check for any .bin file in the model search directories
+    // Otherwise check for any .tzf or .tzf.gz file
     for dir in &dirs {
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_file()
-                    && path
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
-                {
-                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                        if stem.starts_with("ggml") || stem.contains("whisper") {
-                            return Some(path);
-                        }
-                    }
+                if path.is_file() && is_tzf_path(&path) {
+                    return Some(path);
                 }
             }
         }
@@ -162,24 +170,67 @@ pub fn find_whisper_model(override_path: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-/// Returns a human-friendly name of the active Whisper model, if found.
+/// Finds a companion file (`silero_vad.onnx`, `tinylid.bin`, `tinypar.tpar`) either
+/// uncompressed or gzipped, checking the ASR model's directory first.
+fn find_companion_file(model_path: &Path, base_name: &str) -> Option<PathBuf> {
+    let gz_name = format!("{base_name}.gz");
+    if let Some(parent) = model_path.parent() {
+        for name in [base_name, &gz_name] {
+            let candidate = parent.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for dir in model_search_dirs() {
+        for name in [base_name, &gz_name] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Returns a human-friendly name of the active tinyasr model, if found.
 pub fn active_model_display_name(override_path: Option<&Path>) -> Option<String> {
-    let path = find_whisper_model(override_path)?;
+    let path = find_tinyasr_model(override_path)?;
     let filename = path.file_name()?.to_string_lossy();
+    let stripped = filename.strip_suffix(".gz").unwrap_or(&filename);
     let is_custom = override_path.is_some();
     for info in &AVAILABLE_MODELS {
-        if filename.eq_ignore_ascii_case(info.filename) {
-            if is_custom {
-                return Some(format!("Custom: {} ({})", info.name, info.size_str));
+        if stripped.eq_ignore_ascii_case(info.filename) {
+            return if is_custom {
+                Some(format!("Custom: {} ({})", info.name, info.size_str))
             } else {
-                return Some(format!("{} ({})", info.name, info.size_str));
-            }
+                Some(format!("{} ({})", info.name, info.size_str))
+            };
         }
     }
     if is_custom {
         Some(format!("Custom: {filename}"))
     } else {
         Some(filename.to_string())
+    }
+}
+
+/// Reads a file from disk, transparently decompressing it if it ends with `.gz`.
+fn read_maybe_gz(path: &Path) -> Result<Vec<u8>, String> {
+    let raw = fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let is_gz = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"));
+    if is_gz {
+        let mut decoder = flate2::read::GzDecoder::new(raw.as_slice());
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|e| format!("Could not decompress {}: {e}", path.display()))?;
+        Ok(out)
+    } else {
+        Ok(raw)
     }
 }
 
@@ -205,7 +256,7 @@ fn try_ffmpeg_conversion(audio_path: &Path) -> Result<Vec<f32>, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let converted_wav = std::env::temp_dir().join(format!("zapfast_whisper_{unique_id}.wav"));
+    let converted_wav = std::env::temp_dir().join(format!("zapfast_tinyasr_{unique_id}.wav"));
 
     let mut cmd = Command::new("ffmpeg");
     #[cfg(target_os = "windows")]
@@ -234,15 +285,13 @@ fn try_ffmpeg_conversion(audio_path: &Path) -> Result<Vec<f32>, String> {
 
     let read_result = (|| {
         let mut reader = hound::WavReader::open(&converted_wav).map_err(|e| e.to_string())?;
-        let i16_samples: Vec<i16> = reader.samples::<i16>().map(|s| s.unwrap_or(0)).collect();
-        if i16_samples.is_empty() {
+        let audio_f32: Vec<f32> = reader
+            .samples::<i16>()
+            .map(|s| s.unwrap_or(0) as f32 / 32_768.0)
+            .collect();
+        if audio_f32.is_empty() {
             return Err("Empty samples from WAV".to_string());
         }
-
-        let mut audio_f32 = vec![0.0f32; i16_samples.len()];
-        whisper_rs::convert_integer_to_float_audio(&i16_samples, &mut audio_f32)
-            .map_err(|e| e.to_string())?;
-
         Ok(audio_f32)
     })();
 
@@ -300,114 +349,211 @@ pub fn resample_linear(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32
         .collect()
 }
 
-/// Transcribes an audio file on disk using the detected Whisper model.
+struct CachedModels {
+    asr_path: PathBuf,
+    vad_path: PathBuf,
+    para_path: Option<PathBuf>,
+    models: tinyasr::Models,
+}
+
+struct CachedLid {
+    lid_path: PathBuf,
+    vad_path: PathBuf,
+    model: tinyasr::lid::Model,
+}
+
+/// Cached models & process-wide lock ensuring only one transcription inference runs at a time.
+static TRANSCRIBE_CACHE: Mutex<Option<CachedModels>> = Mutex::new(None);
+static LID_CACHE: Mutex<Option<CachedLid>> = Mutex::new(None);
+
+fn map_language_code(language: &str) -> String {
+    let lower = language.trim().to_lowercase();
+    match lower.as_str() {
+        "portuguese" | "pt" | "pt-br" | "pt-pt" => "pt".to_string(),
+        "spanish" | "es" => "es".to_string(),
+        "english" | "en" => "en".to_string(),
+        "french" | "fr" => "fr".to_string(),
+        "german" | "de" => "de".to_string(),
+        "italian" | "it" => "it".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn load_or_get_models(
+    asr_path: &Path,
+    vad_path: &Path,
+    para_path: Option<&Path>,
+    cache: &mut Option<CachedModels>,
+) -> Result<(), String> {
+    let same = cache.as_ref().is_some_and(|c| {
+        c.asr_path == asr_path && c.vad_path == vad_path && c.para_path.as_deref() == para_path
+    });
+    if same {
+        return Ok(());
+    }
+
+    let asr_bytes = read_maybe_gz(asr_path)?;
+    let vad_bytes = read_maybe_gz(vad_path)?;
+    let mut models = tinyasr::Models::load(tinyasr::Files {
+        asr: &asr_bytes,
+        vad: &vad_bytes,
+    })
+    .map_err(|e| format!("Failed to load tinyasr model: {e}"))?;
+
+    if let Some(para) = para_path {
+        if let Ok(para_bytes) = read_maybe_gz(para) {
+            if let Err(e) = models.set_para(Some(&para_bytes)) {
+                log::warn!("Failed to load tinypar model {}: {e}", para.display());
+            }
+        }
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    models.set_threads(threads.clamp(1, 8));
+
+    *cache = Some(CachedModels {
+        asr_path: asr_path.to_path_buf(),
+        vad_path: vad_path.to_path_buf(),
+        para_path: para_path.map(Path::to_path_buf),
+        models,
+    });
+    Ok(())
+}
+
+fn detect_language(
+    asr_path: &Path,
+    vad_path: &Path,
+    audio_f32: &[f32],
+    langs: &[&str],
+) -> Option<String> {
+    if langs.is_empty() {
+        return None;
+    }
+    if langs.len() == 1 {
+        return Some(langs[0].to_string());
+    }
+
+    let lid_path = find_companion_file(asr_path, "tinylid.bin")?;
+    let mut guard = LID_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let needs_load = guard
+        .as_ref()
+        .is_none_or(|c| c.lid_path != lid_path || c.vad_path != vad_path);
+    if needs_load {
+        let lid_bytes = match read_maybe_gz(&lid_path) {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!("Failed to read tinylid model: {e}");
+                return None;
+            }
+        };
+        let mut model = match tinyasr::lid::Model::from_bytes(&lid_bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                log::warn!("Failed to load tinylid model: {e}");
+                return None;
+            }
+        };
+        if let Ok(vad_bytes) = read_maybe_gz(vad_path) {
+            let _ = model.set_vad(&vad_bytes);
+        }
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        model.set_threads(threads.clamp(1, 4));
+        *guard = Some(CachedLid {
+            lid_path,
+            vad_path: vad_path.to_path_buf(),
+            model,
+        });
+    }
+
+    let cached = guard.as_ref()?;
+    cached.model.detect(audio_f32, langs).map(|(lang, _p)| lang)
+}
+
+/// Joins recognized `tinyasr::Word` chunks respecting `word.join` spacing.
+fn join_words(words: &[tinyasr::Word]) -> String {
+    let mut out = String::new();
+    for word in words {
+        if word.text.is_empty() {
+            continue;
+        }
+        if !out.is_empty() && !word.join {
+            out.push(' ');
+        }
+        out.push_str(&word.text);
+    }
+    out
+}
+
+/// Transcribes an audio file on disk using the detected tinyasr model.
 pub fn transcribe_file(
     audio_path: &Path,
     language: &str,
     model_override: Option<&Path>,
 ) -> Result<String, String> {
-    let model_path = find_whisper_model(model_override).ok_or_else(|| {
-        "No Whisper model found. Place a ggml model in the models folder or choose one in Settings.".to_string()
+    let mut cache_guard = TRANSCRIBE_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let asr_path = find_tinyasr_model(model_override).ok_or_else(|| {
+        "No tinyasr model found. Place a .tzf (or .tzf.gz) model and silero_vad.onnx in the models folder, or choose one in Settings.".to_string()
     })?;
+    let vad_path = find_companion_file(&asr_path, "silero_vad.onnx").ok_or_else(|| {
+        format!(
+            "Missing silero_vad.onnx (or .gz) companion file needed by tinyasr. Place it next to {} or in the models folder.",
+            asr_path.display()
+        )
+    })?;
+    let para_path = find_companion_file(&asr_path, "tinypar.tpar");
 
     let audio_f32 = decode_and_resample_to_16k(audio_path)?;
     if audio_f32.is_empty() {
         return Err("Audio file contains no samples".to_string());
     }
 
-    let ctx = whisper_rs::WhisperContext::new_with_params(
-        &model_path,
-        whisper_rs::WhisperContextParameters::default(),
-    )
-    .map_err(|e| format!("Failed to load Whisper model: {e}"))?;
+    load_or_get_models(&asr_path, &vad_path, para_path.as_deref(), &mut cache_guard)?;
+    let models = &cache_guard.as_ref().unwrap().models;
+    let model_langs = models.langs();
 
-    let mut state = ctx.create_state().map_err(|e| e.to_string())?;
+    let requested = map_language_code(language);
+    let lang_code = if requested.is_empty() || requested == "auto" {
+        detect_language(&asr_path, &vad_path, &audio_f32, &model_langs).unwrap_or_else(|| {
+            model_langs
+                .iter()
+                .copied()
+                .find(|c| *c == "en")
+                .or_else(|| model_langs.first().copied())
+                .unwrap_or("en")
+                .to_string()
+        })
+    } else {
+        requested
+    };
 
-    let mut params =
-        whisper_rs::FullParams::new(whisper_rs::SamplingStrategy::Greedy { best_of: 1 });
-    params.set_print_progress(false);
-    params.set_print_special(false);
-    params.set_print_realtime(false);
-    params.set_print_timestamps(false);
+    let mut transcription =
+        tinyasr::Transcription::new(models, &lang_code, tinyasr::DEFAULT_BEAM)?;
+    transcription.push(&audio_f32);
+    transcription.finish();
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get() as i32)
-        .unwrap_or(4);
-    params.set_n_threads(threads.clamp(1, 8));
-
-    let lower_lang;
-    if !language.is_empty() && language != "auto" {
-        lower_lang = language.to_lowercase();
-        let mapped = match lower_lang.as_str() {
-            "portuguese" | "pt" | "pt-br" | "pt-pt" => "pt",
-            "spanish" | "es" => "es",
-            "english" | "en" => "en",
-            "french" | "fr" => "fr",
-            "german" | "de" => "de",
-            "italian" | "it" => "it",
-            other => other,
-        };
-        params.set_language(Some(mapped));
+    let mut all_words = Vec::new();
+    for piece in transcription {
+        all_words.extend(piece);
     }
 
-    state.full(params, &audio_f32).map_err(|e| e.to_string())?;
-
-    let mut text = String::new();
-    for segment in state.as_iter() {
-        text.push_str(&segment.to_string());
-        text.push(' ');
-    }
-
+    let text = join_words(&all_words);
     clean_transcript(&text)
 }
 
 fn clean_transcript(raw: &str) -> Result<String, String> {
-    let hallucinations = [
-        "o que é isso",
-        "o que e isso",
-        "o que é isso?",
-        "o que e isso?",
-        "[silence]",
-        "(silence)",
-        "[music]",
-        "(music)",
-        "obrigado por assistir",
-        "[música]",
-        "(música)",
-        "[musica]",
-        "(musica)",
-        "thank you for watching",
-    ];
-
-    let mut final_text = raw.trim().to_string();
-    let lower_text = final_text.to_lowercase();
-
-    for h in hallucinations.iter() {
-        let stripped = lower_text
-            .replace(h, "")
-            .replace(' ', "")
-            .replace('.', "")
-            .replace(',', "")
-            .replace('-', "");
-        if stripped.is_empty() || (lower_text.starts_with(h) && stripped.len() < 5) {
-            final_text = String::new();
-            break;
-        }
-    }
-
-    let tags = [
-        "[música]", "(música)", "[musica]", "(musica)", "[music]", "(music)", "[silence]",
-        "(silence)", "♪",
-    ];
-    for tag in tags {
-        final_text = final_text.replace(tag, "");
-    }
-
-    let trimmed = final_text.trim();
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("No speech detected in audio".to_string());
     }
-
     Ok(trimmed.to_string())
 }
 
@@ -417,18 +563,47 @@ mod tests {
 
     #[test]
     fn test_clean_transcript_valid() {
-        let raw = "  [music] Olá, tudo bem? ♪  ";
+        let raw = "  Olá, tudo bem?  ";
         let cleaned = clean_transcript(raw).expect("should clean successfully");
         assert_eq!(cleaned, "Olá, tudo bem?");
     }
 
     #[test]
-    fn test_clean_transcript_hallucination() {
-        let raw = "[silence]";
-        assert!(clean_transcript(raw).is_err());
+    fn test_clean_transcript_empty() {
+        assert!(clean_transcript("   ").is_err());
+    }
 
-        let raw2 = "obrigado por assistir.";
-        assert!(clean_transcript(raw2).is_err());
+    #[test]
+    fn test_join_words_spacing() {
+        let words = vec![
+            tinyasr::Word {
+                text: "Hello".into(),
+                start: 0.0,
+                end: 0.3,
+                join: false,
+            },
+            tinyasr::Word {
+                text: "world!".into(),
+                start: 0.3,
+                end: 0.7,
+                join: false,
+            },
+            tinyasr::Word {
+                text: "ok".into(),
+                start: 0.7,
+                end: 0.9,
+                join: true,
+            },
+        ];
+        assert_eq!(join_words(&words), "Hello world!ok");
+    }
+
+    #[test]
+    fn test_is_tzf_path() {
+        assert!(is_tzf_path(Path::new("en-es-it-pt.tzf")));
+        assert!(is_tzf_path(Path::new("en-es-it-pt.tzf.gz")));
+        assert!(!is_tzf_path(Path::new("ggml-small.bin")));
+        assert!(!is_tzf_path(Path::new("silero_vad.onnx")));
     }
 
     #[test]
@@ -439,11 +614,4 @@ mod tests {
         assert_eq!(resampled[0], 0.0);
         assert_eq!(resampled[1], 3.0);
     }
-
-    #[test]
-    fn test_find_whisper_model() {
-        let model = find_whisper_model(None);
-        assert!(model.is_some(), "Expected to discover ggml model in sibling directory");
-    }
 }
-

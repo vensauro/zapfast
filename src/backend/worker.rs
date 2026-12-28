@@ -10230,8 +10230,8 @@ impl Worker {
                 let waker = self.waker.clone();
                 tokio::task::spawn_blocking(move || {
                     let mut dialog = rfd::FileDialog::new()
-                        .set_title("Choose Whisper model")
-                        .add_filter("GGML Model (*.bin)", &["bin"]);
+                        .set_title("Choose tinyasr model")
+                        .add_filter("tinyasr Model (*.tzf, *.tzf.gz)", &["tzf", "gz"]);
                     if let Some(home) = directories::UserDirs::new() {
                         dialog = dialog.set_directory(home.home_dir());
                     }
